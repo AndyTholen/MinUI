@@ -182,6 +182,77 @@ static int Zip_inflate(FILE* zip, FILE* dst, size_t size) { // compressed
 	}
 }
 
+// sizes in local headers can be missing (streamed zips store them in a trailing
+// data descriptor instead) so we rely on the central directory which is always complete
+#define ZIP_EOCD_SIZE 22
+#define ZIP_CENTRAL_SIZE 46
+static int Zip_findCentral(FILE* zip, uint32_t* offset, uint16_t* count) {
+	if (fseek(zip, 0, SEEK_END)) return -1;
+	long zip_size = ftell(zip);
+	if (zip_size<ZIP_EOCD_SIZE) return -1;
+	
+	// the end record can be followed by a comment of up to 65535 bytes
+	long tail_size = MIN(zip_size, ZIP_EOCD_SIZE + 65535);
+	uint8_t* tail = malloc(tail_size);
+	if (!tail) return -1;
+	
+	int ret = -1;
+	if (!fseek(zip, zip_size-tail_size, SEEK_SET) && tail_size==fread(tail, 1, tail_size, zip)) {
+		for (long i=tail_size-ZIP_EOCD_SIZE; i>=0; i--) {
+			if (memcmp(tail+i, "PK\5\6", 4)) continue;
+			*count  = ZIP_LE_READ16(tail+i+10);
+			*offset = ZIP_LE_READ32(tail+i+16);
+			ret = 0;
+			break;
+		}
+	}
+	free(tail);
+	return ret;
+}
+// finds the first file with a supported extension and leaves zip positioned at its data
+static int Zip_findFile(FILE* zip, char** extensions, char* filename, uint16_t* method, uint32_t* compressed_size) {
+	uint32_t next;
+	uint16_t count;
+	if (Zip_findCentral(zip, &next, &count)) return -1;
+	
+	uint8_t header[ZIP_CENTRAL_SIZE];
+	while (count--) {
+		if (fseek(zip, next, SEEK_SET)) return -1;
+		if (ZIP_CENTRAL_SIZE!=fread(header, 1, ZIP_CENTRAL_SIZE, zip)) return -1;
+		if (memcmp(header, "PK\1\2", 4)) return -1;
+		
+		uint16_t len = ZIP_LE_READ16(&header[28]);
+		next += ZIP_CENTRAL_SIZE + len + ZIP_LE_READ16(&header[30]) + ZIP_LE_READ16(&header[32]);
+		if (len>=MAX_PATH) continue;
+		
+		if (len!=fread(filename, 1, len, zip)) return -1;
+		filename[len] = '\0';
+		LOG_info("filename: %s\n", filename);
+		
+		int found = 0;
+		for (int i=0; extensions[i]; i++) {
+			char extension[32];
+			snprintf(extension, sizeof(extension), ".%s", extensions[i]);
+			if (suffixMatch(extension, filename)) {
+				found = 1;
+				break;
+			}
+		}
+		if (!found) continue;
+		
+		*method = ZIP_LE_READ16(&header[10]);
+		*compressed_size = ZIP_LE_READ32(&header[20]);
+		
+		// name and extra lengths can differ in the local header
+		uint8_t local[ZIP_HEADER_SIZE];
+		if (fseek(zip, ZIP_LE_READ32(&header[42]), SEEK_SET)) return -1;
+		if (ZIP_HEADER_SIZE!=fread(local, 1, ZIP_HEADER_SIZE, zip)) return -1;
+		if (memcmp(local, "PK\3\4", 4)) return -1;
+		return fseek(zip, ZIP_LE_READ16(&local[26]) + ZIP_LE_READ16(&local[28]), SEEK_CUR);
+	}
+	return -1;
+}
+
 ///////////////////////////////////////
 
 static struct Game {
@@ -193,6 +264,16 @@ static struct Game {
 	size_t size;
 	int is_open;
 } game;
+static void Game_removeTmp(void) {
+	if (!game.tmp_path[0]) return;
+	remove(game.tmp_path);
+	char* tmp = strrchr(game.tmp_path, '/');
+	if (tmp) {
+		tmp[0] = '\0';
+		rmdir(game.tmp_path); // created by mkdtemp()
+	}
+	game.tmp_path[0] = '\0';
+}
 static void Game_open(char* path) {
 	LOG_info("Game_open\n");
 	memset(&game, 0, sizeof(game));
@@ -227,72 +308,40 @@ static void Game_open(char* path) {
 			}
 			
 			// extract a known file format
-			uint8_t header[ZIP_HEADER_SIZE];
-			uint32_t next = 0;
-			uint16_t len = 0;
 			char filename[MAX_PATH];
+			uint16_t method = 0;
 			uint32_t compressed_size = 0;
-			char extension[8];
-			while (1) {
-				if (next) fseek(zip, next, SEEK_CUR);
-				
-				if (ZIP_HEADER_SIZE!=fread(header, 1, ZIP_HEADER_SIZE, zip)) break;
-				
-				if ((uint16_t)(header[6]) & 0x0008) break;
-				
-				len = ZIP_LE_READ16(&header[26]);
-				if (len>=MAX_PATH) break;
-				
-				if (len!=fread(filename,1,len,zip)) break;
-				filename[len] = '\0';
-				LOG_info("filename: %s\n", filename);
-				
-				compressed_size = ZIP_LE_READ32(&header[18]);
-				
-				fseek(zip, ZIP_LE_READ16(&header[28]), SEEK_CUR);
-				next = compressed_size;
-				
-				int found = 0;
-				for (i=0; extensions[i]; i++) {
-					sprintf(extension, ".%s", extensions[i]);
-					if (suffixMatch(extension, filename)) {
-						
-						found = 1;
-						break;
-					}
+			if (!Zip_findFile(zip, extensions, filename, &method, &compressed_size)) {
+				char tmp_dirname[] = "/tmp/minarch-XXXXXX";
+				if (!mkdtemp(tmp_dirname)) {
+					LOG_error("Error creating temporary folder: %s\n", strerror(errno));
+					fclose(zip);
+					return;
 				}
-				if (!found) continue;
-				
-				char tmp_template[MAX_PATH];
-				strcpy(tmp_template, "/tmp/minarch-XXXXXX");
-				char* tmp_dirname = mkdtemp(tmp_template);
-				// LOG_info("tmp_dirname: %s\n", tmp_dirname);
-				sprintf(game.tmp_path, "%s/%s", tmp_dirname, basename(filename));
-				
-				// TODO: we need to clear game.tmp_path if anything below this point fails!
+				snprintf(game.tmp_path, MAX_PATH, "%s/%s", tmp_dirname, basename(filename));
 				
 				FILE* dst = fopen(game.tmp_path, "w");
 				if (dst==NULL) {
-					game.tmp_path[0] = '\0';
 					LOG_error("Error extracting file: %s\n\t%s\n", filename, strerror(errno));
+					Game_removeTmp();
+					fclose(zip);
 					return;
 				}
 				
 				Zip_extract_t extract = NULL;
-				switch (ZIP_LE_READ16(&header[8])) {
+				switch (method) {
 					case 0: extract = Zip_copy; break;
 					case 8: extract = Zip_inflate; break;
 				}
 				
-				if (!extract || extract(zip,dst,compressed_size)) {
-					game.tmp_path[0] = '\0';
+				int failed = !extract || extract(zip,dst,compressed_size);
+				if (fclose(dst)) failed = 1; // eg. /tmp is full
+				if (failed) {
 					LOG_error("Error extracting file: %s\n\t%s\n", filename, strerror(errno));
+					Game_removeTmp();
+					fclose(zip);
 					return;
 				}
-				
-				fclose(dst);
-				
-				break;
 			}
 			
 			fclose(zip);
@@ -327,9 +376,9 @@ static void Game_open(char* path) {
 	
 	// m3u-based?
 	char* tmp;
-	char m3u_path[256];
-	char base_path[256];
-	char dir_name[256];
+	char m3u_path[MAX_PATH];
+	char base_path[MAX_PATH];
+	char dir_name[MAX_PATH];
 
 	strcpy(m3u_path, game.path);
 	tmp = strrchr(m3u_path, '/') + 1;
@@ -343,11 +392,8 @@ static void Game_open(char* path) {
 	tmp = strrchr(m3u_path, '/');
 	strcpy(dir_name, tmp);
 	
-	tmp = m3u_path + strlen(m3u_path); 
-	strcpy(tmp, dir_name);
-	
 	tmp = m3u_path + strlen(m3u_path);
-	strcpy(tmp, ".m3u");
+	snprintf(tmp, MAX_PATH-(tmp-m3u_path), "%s.m3u", dir_name);
 	
 	if (exists(m3u_path)) {
 		strcpy(game.m3u_path, m3u_path);
@@ -358,7 +404,7 @@ static void Game_open(char* path) {
 }
 static void Game_close(void) {
 	if (game.data) free(game.data);
-	if (game.tmp_path[0]) remove(game.tmp_path);
+	Game_removeTmp();
 	game.is_open = 0;
 	VIB_setStrength(0); // just in case
 }
@@ -381,6 +427,31 @@ static void Game_changeDisc(char* path) {
 }
 
 ///////////////////////////////////////
+
+// writes to a temporary file in the same folder then swaps it into place
+// so the previous save survives a failed write or sudden loss of power
+static int writeFileSafely(const char* path, const void* data, size_t size) {
+	char tmp_path[MAX_PATH];
+	strcpy(tmp_path, path);
+	char* tmp = strrchr(tmp_path, '/');
+	if (!tmp) return -1;
+	snprintf(tmp+1, MAX_PATH-(tmp+1-tmp_path), ".minarch.tmp");
+	
+	FILE* file = fopen(tmp_path, "w");
+	if (!file) return -1;
+	
+	int failed = size!=fwrite(data, 1, size, file);
+	if (!failed) failed = fflush(file) || fsync(fileno(file));
+	if (fclose(file)) failed = 1;
+	if (!failed) failed = rename(tmp_path, path);
+	if (failed) {
+		int err = errno;
+		unlink(tmp_path);
+		errno = err;
+		return -1;
+	}
+	return 0;
+}
 
 static void SRAM_getPath(char* filename) {
 	sprintf(filename, "%s/%s.sav", core.saves_dir, game.name);
@@ -412,19 +483,11 @@ static void SRAM_write(void) {
 	SRAM_getPath(filename);
 	printf("sav path (write): %s\n", filename);
 		
-	FILE *sram_file = fopen(filename, "w");
-	if (!sram_file) {
-		LOG_error("Error opening SRAM file: %s\n", strerror(errno));
-		return;
-	}
-
 	void *sram = core.get_memory_data(RETRO_MEMORY_SAVE_RAM);
 
-	if (!sram || sram_size != fwrite(sram, 1, sram_size, sram_file)) {
-		LOG_error("Error writing SRAM data to file\n");
+	if (!sram || writeFileSafely(filename, sram, sram_size)) {
+		LOG_error("Error writing SRAM data to file: %s\n", strerror(errno));
 	}
-
-	fclose(sram_file);
 
 	sync();
 }
@@ -461,19 +524,11 @@ static void RTC_write(void) {
 	RTC_getPath(filename);
 	printf("rtc path (write) size(%u): %s\n", rtc_size, filename);
 		
-	FILE *rtc_file = fopen(filename, "w");
-	if (!rtc_file) {
-		LOG_error("Error opening RTC file: %s\n", strerror(errno));
-		return;
-	}
-
 	void *rtc = core.get_memory_data(RETRO_MEMORY_RTC);
 
-	if (!rtc || rtc_size != fwrite(rtc, 1, rtc_size, rtc_file)) {
-		LOG_error("Error writing RTC data to file\n");
+	if (!rtc || writeFileSafely(filename, rtc, rtc_size)) {
+		LOG_error("Error writing RTC data to file: %s\n", strerror(errno));
 	}
-
-	fclose(rtc_file);
 
 	sync();
 }
@@ -491,6 +546,7 @@ static void State_read(void) { // from picoarch
 	int was_ff = fast_forward;
 	fast_forward = 0;
 
+	FILE *state_file = NULL;
 	void *state = calloc(1, state_size);
 	if (!state) {
 		LOG_error("Couldn't allocate memory for state\n");
@@ -500,7 +556,7 @@ static void State_read(void) { // from picoarch
 	char filename[MAX_PATH];
 	State_getPath(filename);
 	
-	FILE *state_file = fopen(filename, "r");
+	state_file = fopen(filename, "r");
 	if (!state_file) {
 		if (state_slot!=8) { // st8 is a default state in MiniUI and may not exist, that's okay
 			LOG_error("Error opening state file: %s (%s)\n", filename, strerror(errno));
@@ -542,25 +598,18 @@ static void State_write(void) { // from picoarch
 	char filename[MAX_PATH];
 	State_getPath(filename);
 	
-	FILE *state_file = fopen(filename, "w");
-	if (!state_file) {
-		LOG_error("Error opening state file: %s (%s)\n", filename, strerror(errno));
-		goto error;
-	}
-
 	if (!core.serialize(state, state_size)) {
 		LOG_error("Error creating save state: %s (%s)\n", filename, strerror(errno));
 		goto error;
 	}
 
-	if (state_size != fwrite(state, 1, state_size, state_file)) {
+	if (writeFileSafely(filename, state, state_size)) {
 		LOG_error("Error writing state data to file: %s (%s)\n", filename, strerror(errno));
 		goto error;
 	}
 
 error:
 	if (state) free(state);
-	if (state_file) fclose(state_file);
 
 	sync();
 	
@@ -3032,11 +3081,11 @@ static struct {
 	SDL_Surface* overlay;
 	char* items[MENU_ITEM_COUNT];
 	char* disc_paths[9]; // up to 9 paths, Arc the Lad Collection is 7 discs
-	char minui_dir[256];
-	char slot_path[256];
-	char base_path[256];
-	char bmp_path[256];
-	char txt_path[256];
+	char minui_dir[MAX_PATH];
+	char slot_path[MAX_PATH];
+	char base_path[MAX_PATH];
+	char bmp_path[MAX_PATH];
+	char txt_path[MAX_PATH];
 	int disc;
 	int total_discs;
 	int slot;
@@ -3063,12 +3112,12 @@ void Menu_init(void) {
 	SDLX_SetAlpha(menu.overlay, SDL_SRCALPHA, 0x80);
 	SDL_FillRect(menu.overlay, NULL, 0);
 	
-	char emu_name[256];
+	char emu_name[MAX_PATH];
 	getEmuName(game.path, emu_name);
-	sprintf(menu.minui_dir, SHARED_USERDATA_PATH "/.minui/%s", emu_name);
+	snprintf(menu.minui_dir, MAX_PATH, SHARED_USERDATA_PATH "/.minui/%s", emu_name);
 	mkdir(menu.minui_dir, 0755);
 
-	sprintf(menu.slot_path, "%s/%s.txt", menu.minui_dir, game.name);
+	snprintf(menu.slot_path, MAX_PATH, "%s/%s.txt", menu.minui_dir, game.name);
 	
 	if (simple_mode) menu.items[ITEM_OPTS] = "Reset";
 	
@@ -3081,16 +3130,14 @@ void Menu_init(void) {
 		//read m3u file
 		FILE* file = fopen(game.m3u_path, "r");
 		if (file) {
-			char line[256];
-			while (fgets(line,256,file)!=NULL) {
+			char line[MAX_PATH];
+			while (fgets(line,MAX_PATH,file)!=NULL) {
 				normalizeNewline(line);
 				trimTrailingNewlines(line);
 				if (strlen(line)==0) continue; // skip empty lines
 		
-				char disc_path[256];
-				strcpy(disc_path, menu.base_path);
-				tmp = disc_path + strlen(disc_path);
-				strcpy(tmp, line);
+				char disc_path[MAX_PATH];
+				snprintf(disc_path, MAX_PATH, "%s%s", menu.base_path, line);
 				
 				// found a valid disc path
 				if (exists(disc_path)) {
@@ -4118,13 +4165,13 @@ static void Menu_updateState(void) {
 	int last_slot = state_slot;
 	state_slot = menu.slot;
 
-	char save_path[256];
+	char save_path[MAX_PATH];
 	State_getPath(save_path);
 
 	state_slot = last_slot;
 
-	sprintf(menu.bmp_path, "%s/%s.%d.bmp", menu.minui_dir, game.name, menu.slot);
-	sprintf(menu.txt_path, "%s/%s.%d.txt", menu.minui_dir, game.name, menu.slot);
+	snprintf(menu.bmp_path, MAX_PATH, "%s/%s.%d.bmp", menu.minui_dir, game.name, menu.slot);
+	snprintf(menu.txt_path, MAX_PATH, "%s/%s.%d.txt", menu.minui_dir, game.name, menu.slot);
 	
 	menu.save_exists = exists(save_path);
 	menu.preview_exists = menu.save_exists && exists(menu.bmp_path);
@@ -4162,12 +4209,12 @@ static void Menu_loadState(void) {
 	
 	if (menu.save_exists) {
 		if (menu.total_discs) {
-			char slot_disc_name[256];
-			getFile(menu.txt_path, slot_disc_name, 256);
+			char slot_disc_name[MAX_PATH];
+			getFile(menu.txt_path, slot_disc_name, MAX_PATH);
 		
-			char slot_disc_path[256];
+			char slot_disc_path[MAX_PATH];
 			if (slot_disc_name[0]=='/') strcpy(slot_disc_path, slot_disc_name);
-			else sprintf(slot_disc_path, "%s%s", menu.base_path, slot_disc_name);
+			else snprintf(slot_disc_path, MAX_PATH, "%s%s", menu.base_path, slot_disc_name);
 		
 			char* disc_path = menu.disc_paths[menu.disc];
 			if (!exactMatch(slot_disc_path, disc_path)) {
@@ -4184,7 +4231,7 @@ static void Menu_loadState(void) {
 static char* getAlias(char* path, char* alias) {
 	// LOG_info("alias path: %s\n", path);
 	char* tmp;
-	char map_path[256];
+	char map_path[MAX_PATH];
 	strcpy(map_path, path);
 	tmp = strrchr(map_path, '/');
 	if (tmp) {
@@ -4199,8 +4246,8 @@ static char* getAlias(char* path, char* alias) {
 	if (exists(map_path)) {
 		FILE* file = fopen(map_path, "r");
 		if (file) {
-			char line[256];
-			while (fgets(line,256,file)!=NULL) {
+			char line[MAX_PATH];
+			while (fgets(line,MAX_PATH,file)!=NULL) {
 				normalizeNewline(line);
 				trimTrailingNewlines(line);
 				if (strlen(line)==0) continue; // skip empty lines
@@ -4258,7 +4305,7 @@ static void Menu_loop(void) {
 	
 	// path and string things
 	char* tmp;
-	char rom_name[256]; // without extension or cruft
+	char rom_name[MAX_PATH]; // without extension or cruft
 	getDisplayName(game.name, rom_name);
 	getAlias(game.path, rom_name);
 	
@@ -4402,7 +4449,7 @@ static void Menu_loop(void) {
 			int ow = GFX_blitHardwareGroup(screen, show_setting);
 			int max_width = screen->w - SCALE1(PADDING * 2) - ow;
 			
-			char display_name[256];
+			char display_name[MAX_PATH];
 			int text_width = GFX_truncateText(font.large, rom_name, display_name, max_width, SCALE1(BUTTON_PADDING*2));
 			max_width = MIN(max_width, text_width);
 

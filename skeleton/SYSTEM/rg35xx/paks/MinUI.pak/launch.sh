@@ -59,7 +59,7 @@ while [ -f "$EXEC_PATH" ]; do
 	
 	if [ -f $NEXT_PATH ]; then
 		CMD=`cat $NEXT_PATH`
-		eval $CMD
+		eval "$CMD"
 		rm -f $NEXT_PATH
 		overclock.elf $CPU_SPEED_PERF
 		echo `date +'%F %T'` > "$DATETIME_PATH"

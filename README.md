@@ -39,6 +39,23 @@ You can [grab the latest version here](https://github.com/shauninman/MinUI/relea
 > POWER. Once asleep the device can safely
 > be powered off manually with the switch.
 
+## Fixes in this fork
+
+This is a fork of [shauninman/MinUI](https://github.com/shauninman/MinUI). It adds these bug fixes:
+
+- Saves, RTC data, and save states are written to a temporary file 
+  first, so a failed write no longer destroys the previous one
+- A folder name with a missing closing parenthesis, eg. `Game Boy (GB`, 
+  no longer crashes the launcher
+- Long file and folder names no longer overflow the launch command 
+  and path buffers
+- Roms with consecutive spaces in their name launch correctly
+- Zip files that store sizes in a data descriptor load correctly, 
+  and temporary files are cleaned up after extraction
+
+> These fixes were tested on a computer with stubbed device libraries.
+> They have not been tested on a handheld yet, so back up your saves first.
+
 ## Supported consoles
 
 Base:

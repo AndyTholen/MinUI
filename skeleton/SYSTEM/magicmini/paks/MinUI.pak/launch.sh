@@ -57,7 +57,7 @@ while [ -f "$EXEC_PATH" ]; do
 	if [ -f $NEXT_PATH ]; then
 		echo $CPU_SPEED_PERF > $CPU_PATH
 		CMD=`cat $NEXT_PATH`
-		eval $CMD
+		eval "$CMD"
 		rm -f $NEXT_PATH
 		echo `date +'%F %T'` > "$DATETIME_PATH"
 		sync

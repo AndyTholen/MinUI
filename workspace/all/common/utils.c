@@ -35,7 +35,7 @@ int hide(char* file_name) {
 
 void getDisplayName(const char* in_name, char* out_name) {
 	char* tmp;
-	char work_name[256];
+	char work_name[MAX_PATH];
 	strcpy(work_name, in_name);
 	strcpy(out_name, in_name);
 	
@@ -84,7 +84,7 @@ void getEmuName(const char* in_name, char* out_name) { // NOTE: both char arrays
 		char* tmp2 = strchr(tmp, '/');
 		if (tmp2) tmp2[0] = '\0';
 		// printf("    tmp1: %s\n", tmp);
-		strcpy(out_name, tmp);
+		memmove(out_name, tmp, strlen(tmp)+1); // overlapping, strcpy isn't safe here
 		tmp = out_name;
 	}
 
@@ -93,9 +93,9 @@ void getEmuName(const char* in_name, char* out_name) { // NOTE: both char arrays
 	if (tmp) {
 		tmp += 1;
 		// printf("    tmp2: %s\n", tmp);
-		strcpy(out_name, tmp);
+		memmove(out_name, tmp, strlen(tmp)+1); // overlapping, strcpy isn't safe here
 		tmp = strchr(out_name,')');
-		tmp[0] = '\0';
+		if (tmp) tmp[0] = '\0'; // closing parenthesis might be missing
 	}
 	
 	// printf(" out_name: %s\n", out_name); fflush(stdout);
